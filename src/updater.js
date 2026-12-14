@@ -1,10 +1,35 @@
 const { app, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const semver = require('semver');
 
 const GITHUB_REPO = 'johngori/purabebot';
+const MAX_INSTALLER_BYTES = 500 * 1024 * 1024;
+
+/**
+ * Only accept installer URLs that point at this repository's release assets.
+ */
+function isTrustedDownloadUrl(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:'
+      && u.hostname === 'github.com'
+      && u.pathname.startsWith(`/${GITHUB_REPO}/releases/download/`);
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * GitHub reports a SHA-256 for each release asset as "sha256:<hex>".
+ */
+function parseSha256Digest(digest) {
+  if (typeof digest !== 'string') return null;
+  const m = digest.match(/^sha256:([0-9a-f]{64})$/i);
+  return m ? m[1].toLowerCase() : null;
+}
 
 /**
  * Clean version string like 'v2.0.1' -> '2.0.1'
@@ -62,7 +87,10 @@ async function checkForUpdates() {
     installerAsset = assets.find(a => a.name && a.name.endsWith('.exe'));
   }
 
-  if (!installerAsset) {
+  const sha256 = installerAsset ? parseSha256Digest(installerAsset.digest) : null;
+
+  // Without a trusted URL and a checksum, don't offer an in-app install.
+  if (!installerAsset || !sha256 || !isTrustedDownloadUrl(installerAsset.browser_download_url)) {
     return {
       hasUpdate: true,
       hasInstaller: false,
@@ -80,68 +108,87 @@ async function checkForUpdates() {
     latestVersion,
     assetName: installerAsset.name,
     downloadUrl: installerAsset.browser_download_url,
+    sha256,
     releaseUrl: release.html_url,
     releaseNotes: release.body
   };
 }
 
 /**
- * Download installer file with redirect support and progress callbacks
+ * Download the installer into a fresh private temp folder and verify its SHA-256
+ * against the digest GitHub reports for the release asset.
  */
-function downloadInstaller(downloadUrl, version, onProgress) {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const destPath = path.join(app.getPath('temp'), `purabebot-setup-${version}.exe`);
-      
-      // Follow redirects using net.fetch
-      const response = await net.fetch(downloadUrl, {
-        headers: {
-          'User-Agent': `purabebot-updater/${app.getVersion()}`
-        }
-      });
+async function downloadInstaller(updateInfo, onProgress) {
+  const { downloadUrl, sha256, latestVersion } = updateInfo;
+  if (!isTrustedDownloadUrl(downloadUrl)) {
+    throw new Error('Untrusted download URL');
+  }
+  if (!sha256) {
+    throw new Error('Missing installer checksum');
+  }
+  const version = normalizeVersion(latestVersion);
+  if (!version) {
+    throw new Error('Invalid version');
+  }
 
-      if (!response.ok) {
-        return reject(new Error(`Download failed with status: ${response.status}`));
-      }
-
-      const totalBytes = parseInt(response.headers.get('content-length') || '0', 10);
-      let receivedBytes = 0;
-
-      const fileStream = fs.createWriteStream(destPath);
-      const reader = response.body.getReader();
-
-      async function pump() {
-        const { done, value } = await reader.read();
-        if (done) {
-          fileStream.end();
-          return;
-        }
-
-        receivedBytes += value.length;
-        fileStream.write(Buffer.from(value));
-
-        if (totalBytes > 0 && typeof onProgress === 'function') {
-          const percent = Math.min(100, Math.round((receivedBytes / totalBytes) * 100));
-          onProgress(percent, receivedBytes, totalBytes);
-        }
-
-        await pump();
-      }
-
-      fileStream.on('finish', () => {
-        resolve(destPath);
-      });
-
-      fileStream.on('error', (err) => {
-        fs.unlink(destPath, () => {});
-        reject(err);
-      });
-
-      await pump();
-    } catch (err) {
-      reject(err);
+  const response = await net.fetch(downloadUrl, {
+    headers: {
+      'User-Agent': `purabebot-updater/${app.getVersion()}`
     }
   });
+  if (!response.ok) {
+    throw new Error(`Download failed with status: ${response.status}`);
+  }
+
+  const totalBytes = parseInt(response.headers.get('content-length') || '0', 10);
+  if (totalBytes > MAX_INSTALLER_BYTES) {
+    throw new Error('Installer is too large');
+  }
+
+  const dir = fs.mkdtempSync(path.join(app.getPath('temp'), 'purabebot-update-'));
+  const destPath = path.join(dir, `purabebot-setup-${version}.exe`);
+  const hash = crypto.createHash('sha256');
+  const fileStream = fs.createWriteStream(destPath);
+  const finished = new Promise((resolve, reject) => {
+    fileStream.on('finish', resolve);
+    fileStream.on('error', reject);
+  });
+
+  const cleanup = () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {} };
+
+  try {
+    const reader = response.body.getReader();
+    let receivedBytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      receivedBytes += value.length;
+      if (receivedBytes > MAX_INSTALLER_BYTES) {
+        throw new Error('Installer is too large');
+      }
+      const chunk = Buffer.from(value);
+      hash.update(chunk);
+      if (!fileStream.write(chunk)) {
+        await new Promise(r => fileStream.once('drain', r));
+      }
+      if (totalBytes > 0 && typeof onProgress === 'function') {
+        onProgress(Math.min(100, Math.round((receivedBytes / totalBytes) * 100)), receivedBytes, totalBytes);
+      }
+    }
+    fileStream.end();
+    await finished;
+  } catch (err) {
+    fileStream.destroy();
+    cleanup();
+    throw err;
+  }
+
+  const actual = hash.digest('hex');
+  if (actual !== sha256) {
+    cleanup();
+    throw new Error('Installer checksum mismatch');
+  }
+  return destPath;
 }
 
 /**
@@ -152,27 +199,14 @@ function runInstallerAndQuit(installerPath) {
     throw new Error('Installer file not found: ' + installerPath);
   }
 
-  const appExe = process.execPath;
-  const isPackaged = app.isPackaged;
-
-  // NSISインストーラーをサイレント(/S)で実行し、画面を出さずにインストール
-  if (isPackaged) {
-    // インストーラーの完了を待って自動的にアプリを再起動
-    const cmd = `start /wait "" "${installerPath}" /S & start "" "${appExe}"`;
-    const child = spawn('cmd.exe', ['/c', cmd], {
-      detached: true,
-      stdio: 'ignore',
-      windowsVerbatimArguments: true
-    });
-    child.unref();
-  } else {
-    // 開発時のテスト: /S でウィザードをスキップして静かに更新
-    const child = spawn(installerPath, ['/S'], {
-      detached: true,
-      stdio: 'ignore'
-    });
-    child.unref();
-  }
+  // Run the NSIS installer silently (/S). --force-run makes the electron-builder
+  // installer start the app again when it finishes. No shell (cmd.exe) involved.
+  const child = spawn(installerPath, ['/S', '--force-run'], {
+    detached: true,
+    stdio: 'ignore',
+    shell: false
+  });
+  child.unref();
 
   // 現在のアプリを終了
   app.quit();
