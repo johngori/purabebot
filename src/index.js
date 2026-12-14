@@ -125,6 +125,67 @@ if (require("electron-squirrel-startup")) {
   app.quit();
 }
 
+// ---------------------------------------------------------------------------
+// Auto update (GitHub Releases)
+// ---------------------------------------------------------------------------
+const updater = require("./updater");
+let fileMenu = null;
+let profileMenu = null;
+let settingsMenu = null;
+let currentUpdateInfo = null;
+
+function sendToMain(channel, ...args) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, ...args);
+  }
+}
+
+async function checkUpdates() {
+  try {
+    const result = await updater.checkForUpdates();
+    if (result.hasUpdate && result.hasInstaller) {
+      currentUpdateInfo = result;
+      sendToMain("update-available", { latestVersion: result.latestVersion });
+    }
+  } catch (err) {
+    console.error("Update check error:", err);
+  }
+}
+
+ipcMain.on("check-for-updates", (event) => {
+  if (!isTrustedSender(event)) return;
+  checkUpdates();
+});
+
+let updateInProgress = false;
+ipcMain.on("start-update", async (event) => {
+  if (!isTrustedSender(event)) return;
+  if (updateInProgress || !currentUpdateInfo || !currentUpdateInfo.downloadUrl) return;
+  updateInProgress = true;
+  try {
+    sendToMain("update-downloading", 0);
+    const installerPath = await updater.downloadInstaller(
+      currentUpdateInfo,
+      (percent) => sendToMain("update-downloading", percent)
+    );
+    sendToMain("update-downloaded");
+    updater.runInstallerAndQuit(installerPath);
+  } catch (err) {
+    console.error("Update download error:", err);
+    updateInProgress = false;
+    sendToMain("update-error", err.message);
+  }
+});
+
+ipcMain.on("show-menu", (event, arg) => {
+  if (!isTrustedSender(event) || !mainWindow || !arg) return;
+  const { name, x, y } = arg;
+  const targetMenu = name === "file" ? fileMenu : name === "profile" ? profileMenu : name === "settings" ? settingsMenu : null;
+  if (targetMenu) {
+    targetMenu.popup({ window: mainWindow, x: Math.round(Number(x) || 0), y: Math.round(Number(y) || 0) });
+  }
+});
+
 const secureWebPreferences = (preloadFile) => ({
   preload: path.join(__dirname, "preload", preloadFile),
   nodeIntegration: false,
@@ -175,91 +236,101 @@ function buildMenu(lang) {
     }
   });
 
-  const menu = Menu.buildFromTemplate([
+  const fileTemplate = [
     {
-      label: locale['menu.file'],
+      label: locale['menu.copyBrowserSourceUrl'],
+      click: () => {
+        const currentPort = store.get('port', 3000);
+        clipboard.writeText(`http://localhost:${currentPort}/`);
+        if (mainWindow) {
+          mainWindow.webContents.send('show-toast', locale['msg.copied']);
+        }
+      }
+    },
+    { role: 'quit', label: locale['menu.quit'] }
+  ];
+
+  const profileTemplate = [
+    myTwitchPageItem,
+    signOutItem
+  ];
+
+  const settingsTemplate = [
+    {
+      label: locale['menu.language'],
       submenu: [
         {
-          label: locale['menu.copyBrowserSourceUrl'],
+          label: '日本語',
+          type: 'radio',
+          checked: lang === 'ja',
           click: () => {
-            const currentPort = store.get('port', 3000);
-            clipboard.writeText(`http://localhost:${currentPort}/`);
-            if (mainWindow) {
-              mainWindow.webContents.send('show-toast', locale['msg.copied']);
-            }
-          }
-        },
-        { role: 'quit', label: locale['menu.quit'] }
-      ]
-    },
-    {
-      label: locale['menu.profile'],
-      submenu: [
-        myTwitchPageItem,
-        signOutItem
-      ]
-    },
-    {
-      label: locale['menu.settings'],
-      submenu: [
-        {
-          label: locale['menu.language'],
-          submenu: [
-            {
-              label: '日本語',
-              type: 'radio',
-              checked: lang === 'ja',
-              click: () => {
-                store.set('language', 'ja');
-                buildMenu('ja');
-                mainWindow.reload();
-              }
-            },
-            {
-              label: 'English',
-              type: 'radio',
-              checked: lang === 'en',
-              click: () => {
-                store.set('language', 'en');
-                buildMenu('en');
-                mainWindow.reload();
-              }
-            }
-          ]
-        },
-        { type: 'separator' },
-        {
-          label: locale['label.helpToggle'],
-          type: 'checkbox',
-          checked: store.get('tglHelp', true),
-          click: (menuItem) => {
-            store.set('tglHelp', menuItem.checked);
-            mainWindow.webContents.send('toggle-help', menuItem.checked);
+            store.set('language', 'ja');
+            buildMenu('ja');
+            mainWindow.reload();
           }
         },
         {
-          label: locale['menu.advancedSettings'],
+          label: 'English',
+          type: 'radio',
+          checked: lang === 'en',
           click: () => {
-            if (advancedSettingsWindow) {
-              advancedSettingsWindow.focus();
-              return;
-            }
-            advancedSettingsWindow = new BrowserWindow({
-              width: 750,
-              height: 600,
-              parent: mainWindow,
-              modal: true,
-              autoHideMenuBar: true,
-              icon: __dirname + "/icon.ico",
-              webPreferences: secureWebPreferences("advancedSettings.js"),
-            });
-            advancedSettingsWindow.loadFile(path.join(__dirname, 'advancedSettings.html'));
-            advancedSettingsWindow.on('closed', () => {
-              advancedSettingsWindow = null;
-            });
+            store.set('language', 'en');
+            buildMenu('en');
+            mainWindow.reload();
           }
         }
       ]
+    },
+    { type: 'separator' },
+    {
+      label: locale['label.helpToggle'],
+      type: 'checkbox',
+      checked: store.get('tglHelp', true),
+      click: (menuItem) => {
+        store.set('tglHelp', menuItem.checked);
+        mainWindow.webContents.send('toggle-help', menuItem.checked);
+      }
+    },
+    {
+      label: locale['menu.advancedSettings'],
+      click: () => {
+        if (advancedSettingsWindow) {
+          advancedSettingsWindow.focus();
+          return;
+        }
+        advancedSettingsWindow = new BrowserWindow({
+          width: 750,
+          height: 600,
+          parent: mainWindow,
+          modal: true,
+          autoHideMenuBar: true,
+          icon: __dirname + "/icon.ico",
+          webPreferences: secureWebPreferences("advancedSettings.js"),
+        });
+        advancedSettingsWindow.loadFile(path.join(__dirname, 'advancedSettings.html'));
+        advancedSettingsWindow.on('closed', () => {
+          advancedSettingsWindow = null;
+        });
+      }
+    }
+  ];
+
+  fileMenu = Menu.buildFromTemplate(fileTemplate);
+  profileMenu = Menu.buildFromTemplate(profileTemplate);
+  settingsMenu = Menu.buildFromTemplate(settingsTemplate);
+
+  const menu = Menu.buildFromTemplate([
+    {
+      label: locale['menu.file'],
+      submenu: fileTemplate
+    },
+    {
+      label: locale['menu.profile'],
+      submenu: profileTemplate
+    },
+    {
+      label: locale['menu.settings'],
+      submenu: settingsTemplate
     }
   ]);
   mainWindow.setMenu(menu);
@@ -274,11 +345,21 @@ const createWindow = () => {
     minHeight: 650,
     maxHeight: 650,
     icon: __dirname + "/icon.ico",
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#0f0f13',
+      symbolColor: '#efefef',
+      height: 34
+    },
     webPreferences: secureWebPreferences("main.js"),
   });
 
   buildMenu(store.get('language', 'ja'));
   mainWindow.loadFile(path.join(__dirname, "index.html"));
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    checkUpdates();
+  });
 
   if (!app.isPackaged && process.env.PURABEBOT_DEVTOOLS === "1") {
     mainWindow.webContents.openDevTools();
