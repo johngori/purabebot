@@ -40,7 +40,7 @@ function t(key, ...args) {
     if (typeof val === 'string') {
         let res = val;
         for (let i = 0; i < args.length; i++) {
-            res = res.replace(new RegExp(`\\{${i}\\}`, 'g'), args[i]);
+            res = res.replace(new RegExp(`\\{${i}\\}`, 'g'), () => String(args[i]));
         }
         return res;
     }
@@ -59,17 +59,44 @@ function applyTranslations() {
 applyTranslations();
 
 const { ipcRenderer } = require('electron');
-const { shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const express = require('express');
 const app = express();
 const server = require('http').createServer(app);
 const cron = require('node-cron');
-var io = require('socket.io')(server);
 const port = new Store().get('port', 3000);
 
-app.use(express.json());
+// The browser-source server is only for this PC (OBS). Bind to loopback only.
+const LISTEN_HOST = '127.0.0.1';
+const ALLOWED_HOSTS = [`localhost:${port}`, `127.0.0.1:${port}`];
+const ALLOWED_ORIGINS = ALLOWED_HOSTS.map(h => `http://${h}`);
+
+function isAllowedOrigin(origin) {
+    // Requests without an Origin header (OBS loading the page, same-origin GETs) are fine.
+    return origin === undefined || ALLOWED_ORIGINS.includes(origin);
+}
+
+var io = require('socket.io')(server, {
+    // Reject connections from other websites (e.g. a malicious page open in the
+    // streamer's browser) and DNS-rebinding attempts.
+    allowRequest: (req, callback) => {
+        const ok = ALLOWED_HOSTS.includes(req.headers.host) && isAllowedOrigin(req.headers.origin);
+        callback(null, ok);
+    }
+});
+
+app.disable('x-powered-by');
+// Block DNS rebinding: only accept requests addressed to localhost.
+app.use((req, res, next) => {
+    if (!ALLOWED_HOSTS.includes(req.headers.host)) return res.sendStatus(403);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+});
+app.use(express.json({ limit: '4kb' }));
 app.use(express.static(__dirname + '/view', {
     etag: false,
     maxAge: 0,
@@ -86,6 +113,8 @@ app.get('/rest-icon', (req, res) => {
     const userDataPath = path.dirname(storeInst.path);
     const iconPath = path.join(userDataPath, `custom_rest_icon.${ext}`);
     if (fs.existsSync(iconPath)) {
+        // The icon may be an SVG: never let it run scripts.
+        res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
         res.sendFile(iconPath);
     } else {
         res.sendStatus(404);
@@ -123,12 +152,24 @@ app.get('/auth', (req, res) => {
   `);
 });
 
+// One-time value tying the Twitch redirect to the login we started (CSRF protection).
+var oauthState = null;
+
+function stateMatches(received) {
+    if (!oauthState || typeof received !== 'string') return false;
+    const a = Buffer.from(received);
+    const b = Buffer.from(oauthState);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 app.post('/auth-token', (req, res) => {
-    const hash = req.body.hash;
-    if (hash) {
+    if (!ALLOWED_ORIGINS.includes(req.headers.origin)) return res.sendStatus(403);
+    const hash = req.body && req.body.hash;
+    if (typeof hash === 'string' && hash.startsWith('#')) {
         const params = new URLSearchParams(hash.substring(1));
         const accessToken = params.get('access_token');
-        if (accessToken) {
+        if (accessToken && stateMatches(params.get('state'))) {
+            oauthState = null;
             handleLoginSuccess(accessToken);
             return res.sendStatus(200);
         }
@@ -140,7 +181,7 @@ io.on('connection', function (socket) {
     socket.emit('refresh', updateInfo());
 });
 
-server.listen(port, function () {
+server.listen(port, LISTEN_HOST, function () {
     console.log('server listening. Port:' + port);
 });
 
@@ -187,7 +228,8 @@ function updateInfo() {
         restPrefixImageUrl: restPrefixImageUrl
     };
     info = { open, joinable, roomName, password, minMember, maxMember, members, currentRestMembers, browserLocales, hideRoomInfo };
-    return info;
+    // What is sent to the browser source. When room info is hidden, it never leaves the app.
+    return Object.assign({}, info, hideRoomInfo ? { roomName: '', password: '' } : {});
 }
 updateInfo();
 
@@ -295,7 +337,10 @@ ipcRenderer.on('asynchronous-reply', (event, arg) => {
                 connectTwitch(arrConfig.username, arrConfig.username, `oauth:${arg['token']}`);
             }
         }).catch(() => {
-            connectTwitch(arrConfig.username, arrConfig.username, `oauth:${arg['token']}`);
+            splashScreen.style.display = "none";
+            form.style.display = "block";
+            btnLoginTwitch.disabled = false;
+            addLog(t('log.validateFailed'));
         });
     } else {
         splashScreen.style.display = "none";
@@ -354,8 +399,14 @@ ipcRenderer.on('sign-out', () => {
 btnLoginTwitch.onclick = function () {
     this.disabled = true;
     addLog(t('log.openingBrowser'));
-    const authUrl = `https://id.twitch.tv/oauth2/authorize?client_id=${CLIENT_ID}&redirect_uri=http://localhost:3000/auth&response_type=token&scope=chat:read+chat:edit+user:manage:whispers`;
-    shell.openExternal(authUrl);
+    oauthState = crypto.randomBytes(32).toString('hex');
+    const authUrl = 'https://id.twitch.tv/oauth2/authorize'
+        + `?client_id=${encodeURIComponent(CLIENT_ID)}`
+        + `&redirect_uri=${encodeURIComponent(`http://localhost:${port}/auth`)}`
+        + '&response_type=token'
+        + '&scope=chat:read+chat:edit+user:manage:whispers'
+        + `&state=${oauthState}`;
+    ipcRenderer.send('open-external', authUrl);
 };
 
 function handleLoginSuccess(accessToken) {
@@ -389,7 +440,7 @@ btnRoom.onclick = function () {
     this.disabled = true;
 
     if (info["open"]) {
-        connectLog.innerText = initData();
+        addLog(initData());
     } else {
         msg = roomCheck();
         if (msg == "") {
@@ -451,9 +502,10 @@ btnNext.onclick = function () {
 };
 
 btnShare.onclick = function () {
-    var tweetText = t('tweet.body', info.members.length, info.minMember, info.maxMember);
-    var url = '%0A%0Ahttps://www.twitch.tv/' + channelName;
-    shell.openExternal('https://twitter.com/intent/tweet?text=' + tweetText + url + '&hashtags=ぷらべぼっと');
+    var tweetText = t('tweet.body', info.members.length, info.minMember, info.maxMember)
+        + '\n\nhttps://www.twitch.tv/' + channelName;
+    ipcRenderer.send('open-external', 'https://twitter.com/intent/tweet?text=' + encodeURIComponent(tweetText)
+        + '&hashtags=' + encodeURIComponent('ぷらべぼっと'));
 };
 
 btnHideRoom.onclick = function () {
@@ -586,18 +638,22 @@ function connectTwitch(botUserName, connectChannel, botOAuth) {
         }
         if (tags.username === channelName || tags.mod) {
             if (!msg.indexOf('!add ')) {
-                if (members.length === minMember - 1) {
-                    client.say(channel, addMember(message.split(' ')[1]));
-                    checkStart();
-                } else {
-                    client.say(channel, addMember(message.split(' ')[1]));
+                const target = normalizeUsername(message.split(' ')[1]);
+                if (target) {
+                    if (members.length === minMember - 1) {
+                        client.say(channel, addMember(target));
+                        checkStart();
+                    } else {
+                        client.say(channel, addMember(target));
+                    }
                 }
             }
             if (!msg.indexOf('!remove ')) {
-                client.say(channel, removeMember(message.split(' ')[1]));
+                const target = normalizeUsername(message.split(' ')[1]);
+                if (target) client.say(channel, removeMember(target));
             }
             if (!msg.indexOf('!open ')) {
-                client.say(channel, openMatch(message.split(' ')[1], message.split(' ')[2]));
+                client.say(channel, openMatch(message.split(' ')[1], message.split(' ')[2], cntPlayer.value, cntRest.value));
             }
             if (!msg.indexOf('!room ')) {
                 client.say(channel, setRoomName(message.split(' ')[1]));
@@ -607,6 +663,13 @@ function connectTwitch(botUserName, connectChannel, botOAuth) {
             }
         }
     });
+}
+
+// Twitch login names: 1-25 chars of letters, digits and underscores. Accepts a leading @.
+function normalizeUsername(name) {
+    if (typeof name !== 'string') return null;
+    const n = name.replace(/^@/, '').toLowerCase();
+    return /^[a-z0-9_]{1,25}$/.test(n) ? n : null;
 }
 
 function addMember(user) {
@@ -735,10 +798,10 @@ function displayRoom() {
     if (!open) {
         message = t('chat.roomNotOpen');
     } else {
-        if (info.password == '') {
-            message = t('chat.roomInfoNoPass', info.roomName);
+        if (password == '') {
+            message = t('chat.roomInfoNoPass', roomName);
         } else {
-            message = t('chat.roomInfoWithPass', info.roomName, info.password);
+            message = t('chat.roomInfoWithPass', roomName, password);
         }
     }
     return message;
@@ -792,7 +855,7 @@ function setRoomName(rn) {
         message = t('chat.renameNotOpen');
     } else {
         roomName = rn;
-        message = t('chat.renameSuccess', roomName);
+        message = hideRoomInfo ? t('chat.renameSuccessHidden') : t('chat.renameSuccess', roomName);
         io.emit('refresh', updateInfo());
     }
     return message;
@@ -804,7 +867,7 @@ function setPassword(pa) {
         message = t('chat.passwordNotOpen');
     } else {
         password = pa === undefined ? 'なし' : pa;
-        message = t('chat.passwordSuccess', password);
+        message = hideRoomInfo ? t('chat.passwordSuccessHidden') : t('chat.passwordSuccess', password);
         io.emit('refresh', updateInfo());
     }
     return message;
@@ -854,7 +917,7 @@ function fncAddMember() {
     var addUserName = fmAddMember.value.trim();
     if (addUserName == "") {
         connectLog.classList.add("err");
-        connectLog.innerText = t('validate.noAddName');
+        addLog(t('validate.noAddName'));
         return false;
     }
     var text = addMember(addUserName);
@@ -862,7 +925,7 @@ function fncAddMember() {
         client.say(channelName, text);
         checkStart();
     } else {
-        connectLog.innerText = text;
+        addLog(text);
     }
     fmAddMember.value = "";
 }

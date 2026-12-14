@@ -3,6 +3,8 @@
 
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' file: data:; connect-src https://id.twitch.tv https://api.twitch.tv wss://irc-ws.chat.twitch.tv; base-uri 'none'; form-action 'none'; object-src 'none'">
   <title>ぷらべぼっと！</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -109,7 +111,6 @@
     </div>
   </div>
 
-  <script src="./twitch.js"></script>
 </body>
 
 </html>

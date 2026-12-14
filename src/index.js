@@ -1,57 +1,152 @@
-const { app, BrowserWindow, ipcMain, Menu, MenuItem, shell, clipboard } = require("electron");
+const { app, BrowserWindow, ipcMain, Menu, MenuItem, shell, clipboard, safeStorage } = require("electron");
 const path = require("path");
 const Store = require("electron-store");
 const locales = require("./locales");
+
+// Allow electron-store to be used from the preload scripts (renderer side).
+Store.initRenderer();
 const store = new Store();
-const username = store.get("username");
-const token = store.get("token");
-const roomname = store.get("roomname");
-const roompass = store.get("roompass");
-const playercnt = store.get("playercnt");
-const restcnt = store.get("restcnt");
-var arrConfig = { username, token };
-var arrRoom = { roomname, roompass, playercnt, restcnt };
+
 let mainWindow = null;
 let advancedSettingsWindow = null;
 let signOutItem = null;
 let myTwitchPageItem = null;
 
-ipcMain.on("asynchronous-message", (event, arg) => {
-  event.reply("asynchronous-reply", arrConfig);
+// ---------------------------------------------------------------------------
+// OAuth token storage (encrypted with the OS keychain via safeStorage)
+// ---------------------------------------------------------------------------
+function saveToken(token) {
+  store.delete("token");
+  store.delete("tokenEnc");
+  if (!token) return;
+  if (safeStorage.isEncryptionAvailable()) {
+    store.set("tokenEnc", safeStorage.encryptString(token).toString("base64"));
+  } else {
+    // Fallback for environments without an OS keychain (e.g. some Linux setups).
+    store.set("token", token);
+  }
+}
+
+function loadToken() {
+  const enc = store.get("tokenEnc");
+  if (enc) {
+    try {
+      return safeStorage.decryptString(Buffer.from(enc, "base64"));
+    } catch (e) {
+      store.delete("tokenEnc");
+      return undefined;
+    }
+  }
+  const plain = store.get("token");
+  // Migrate tokens saved in plain text by older versions.
+  if (plain && safeStorage.isEncryptionAvailable()) saveToken(plain);
+  return plain;
+}
+
+function getConfig() {
+  return { username: store.get("username"), token: loadToken() };
+}
+
+function getRoom() {
+  return {
+    roomname: store.get("roomname"),
+    roompass: store.get("roompass"),
+    playercnt: store.get("playercnt"),
+    restcnt: store.get("restcnt"),
+  };
+}
+
+// Only accept IPC from our own windows (pages loaded from the app's files).
+function isTrustedSender(event) {
+  const frame = event.senderFrame;
+  return !!frame && typeof frame.url === "string" && frame.url.startsWith("file://");
+}
+
+ipcMain.on("asynchronous-message", (event) => {
+  if (!isTrustedSender(event)) return;
+  app.whenReady().then(() => event.reply("asynchronous-reply", getConfig()));
 });
 
 ipcMain.on("sendData", (event, arg) => {
-  event.reply("getData", arrConfig);
-  store.set("username", arg["username"]);
-  store.set("token", arg["token"]);
+  if (!isTrustedSender(event) || !arg) return;
+  if (arg["username"]) {
+    store.set("username", String(arg["username"]));
+  } else {
+    store.delete("username");
+  }
+  saveToken(arg["token"] ? String(arg["token"]) : "");
 });
 
-ipcMain.on("asynchronous-message2", (event, arg) => {
-  event.reply("asynchronous-reply2", arrRoom);
+ipcMain.on("asynchronous-message2", (event) => {
+  if (!isTrustedSender(event)) return;
+  event.reply("asynchronous-reply2", getRoom());
 });
 
-ipcMain.on("logged-in", () => {
+ipcMain.on("logged-in", (event) => {
+  if (!isTrustedSender(event)) return;
   if (signOutItem) signOutItem.enabled = true;
   if (myTwitchPageItem) myTwitchPageItem.enabled = true;
 });
 
 ipcMain.on("sendRoomInfo", (event, arg) => {
-  event.reply("getRoomInfo", arrRoom);
+  if (!isTrustedSender(event) || !arg) return;
   store.set("roomname", arg["roomname"]);
   store.set("roompass", arg["roompass"]);
   store.set("playercnt", arg["playercnt"]);
   store.set("restcnt", arg["restcnt"]);
 });
 
-ipcMain.on("settings-updated", () => {
+ipcMain.on("settings-updated", (event) => {
+  if (!isTrustedSender(event)) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("settings-updated");
   }
 });
 
+// Only https links to known sites may be opened in the user's browser.
+const ALLOWED_EXTERNAL_HOSTS = ["id.twitch.tv", "www.twitch.tv", "twitch.tv", "twitter.com", "x.com"];
+function openExternalSafe(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol === "https:" && ALLOWED_EXTERNAL_HOSTS.includes(u.hostname)) {
+      shell.openExternal(u.toString());
+    }
+  } catch (e) {
+    // ignore malformed URLs
+  }
+}
+
+ipcMain.on("open-external", (event, url) => {
+  if (!isTrustedSender(event)) return;
+  openExternalSafe(String(url));
+});
+
 if (require("electron-squirrel-startup")) {
   app.quit();
 }
+
+const secureWebPreferences = (preloadFile) => ({
+  preload: path.join(__dirname, "preload", preloadFile),
+  nodeIntegration: false,
+  contextIsolation: true,
+  // The preload script needs Node.js (express, tmi.js, fs), so the renderer
+  // sandbox is off; page scripts still have no Node.js access thanks to
+  // contextIsolation, and the pages run no scripts of their own (see CSP).
+  sandbox: false,
+  webSecurity: true,
+  allowRunningInsecureContent: false,
+});
+
+// Never let our windows navigate away or open new windows.
+app.on("web-contents-created", (event, contents) => {
+  contents.on("will-navigate", (e, url) => {
+    if (!url.startsWith("file://")) e.preventDefault();
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    openExternalSafe(url);
+    return { action: "deny" };
+  });
+});
 
 function buildMenu(lang) {
   const locale = locales[lang] || locales['ja'];
@@ -62,8 +157,7 @@ function buildMenu(lang) {
     enabled: wasEnabled,
     click: () => {
       store.delete("username");
-      store.delete("token");
-      arrConfig = { username: undefined, token: undefined };
+      saveToken("");
       signOutItem.enabled = false;
       if (myTwitchPageItem) myTwitchPageItem.enabled = false;
       mainWindow.webContents.send('sign-out');
@@ -76,7 +170,7 @@ function buildMenu(lang) {
     click: () => {
       const currentUsername = store.get("username");
       if (currentUsername) {
-        shell.openExternal(`https://twitch.tv/${currentUsername}`);
+        openExternalSafe(`https://www.twitch.tv/${encodeURIComponent(currentUsername)}`);
       }
     }
   });
@@ -157,9 +251,7 @@ function buildMenu(lang) {
               modal: true,
               autoHideMenuBar: true,
               icon: __dirname + "/icon.ico",
-              webPreferences: {
-                nodeIntegration: true,
-              }
+              webPreferences: secureWebPreferences("advancedSettings.js"),
             });
             advancedSettingsWindow.loadFile(path.join(__dirname, 'advancedSettings.html'));
             advancedSettingsWindow.on('closed', () => {
@@ -182,15 +274,15 @@ const createWindow = () => {
     minHeight: 650,
     maxHeight: 650,
     icon: __dirname + "/icon.ico",
-    webPreferences: {
-      nodeIntegration: true,
-    },
+    webPreferences: secureWebPreferences("main.js"),
   });
 
   buildMenu(store.get('language', 'ja'));
   mainWindow.loadFile(path.join(__dirname, "index.html"));
 
-  mainWindow.webContents.openDevTools()
+  if (!app.isPackaged && process.env.PURABEBOT_DEVTOOLS === "1") {
+    mainWindow.webContents.openDevTools();
+  }
 };
 
 app.on("ready", () => {
