@@ -18,7 +18,7 @@ function formatString(str, ...args) {
     if (!str) return '';
     let res = str;
     for (let i = 0; i < args.length; i++) {
-        res = res.replace(new RegExp(`\\{${i}\\}`, 'g'), args[i]);
+        res = res.replace(new RegExp(`\\{${i}\\}`, 'g'), () => String(args[i]));
     }
     return res;
 }

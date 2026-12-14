@@ -40,6 +40,7 @@ module.exports = {
     // Log messages (UI panel)
     'log.autoConnecting': '保存された情報で自動接続しています...',
     'log.reAuthRequired': 'ウィスパー機能に必要な権限がありません。再度Twitchでログインしてください。',
+    'log.validateFailed': 'Twitchに接続できず、ログイン情報を確認できませんでした。ネットワークを確認して、再度ログインしてください。',
     'log.openingBrowser': 'ブラウザでTwitch認証を行ってください...',
     'log.fetchingUser': 'ユーザー情報を取得しています...',
     'log.connected': (ch) => `${ch}に接続しました。`,
@@ -80,8 +81,10 @@ module.exports = {
     'chat.roomInfoWithPass': (rn, pa) => `部屋名「${rn}」、パスワード「${pa}」`,
     'chat.renameNotOpen': '受付を開始していません。',
     'chat.renameSuccess': (rn) => `部屋名を「${rn}」に変更しました。`,
+    'chat.renameSuccessHidden': '部屋名を変更しました。参加者は「!room」でウィスパーを受け取れます。',
     'chat.passwordNotOpen': '受付を開始していません。',
     'chat.passwordSuccess': (pa) => `パスワードを「${pa}」に変更しました。`,
+    'chat.passwordSuccessHidden': 'パスワードを変更しました。参加者は「!room」でウィスパーを受け取れます。',
     'chat.startReady': (members) => `${members} お待たせしました。プラベが開催できますのでご準備お願いします！`,
     'chat.rotated': (user) => `${user} さんが休憩を回しました。`,
     'chat.whisperRoomInfoNoPass': (rn) => `プラベへの参加ありがとうございます！部屋情報：部屋名「${rn}」／パスワードなし`,
@@ -130,6 +133,10 @@ module.exports = {
     'label.sizeXLarge': '特大 (44px)',
     'desc.restPrefixImage': 'OBS等のブラウザソースで休憩中メンバーの前に表示される画像またはGIF（アニメーション対応）です。',
     'browser.restPrefix': '☕ {0}',
+    'update.btnUpdate': (v) => `⚡ v${v} 更新`,
+    'update.downloading': (p) => `更新中... ${p}%`,
+    'update.install': '再起動して適用',
+    'update.error': '更新のダウンロードに失敗しました',
   },
 
   en: {
@@ -171,6 +178,7 @@ module.exports = {
     // Log messages (UI panel)
     'log.autoConnecting': 'Auto-connecting with saved credentials...',
     'log.reAuthRequired': 'Whisper permission is missing. Please log in with Twitch again.',
+    'log.validateFailed': 'Could not reach Twitch to verify your login. Check your network and log in again.',
     'log.openingBrowser': 'Please complete Twitch authentication in your browser...',
     'log.fetchingUser': 'Fetching user information...',
     'log.connected': (ch) => `Connected to ${ch}.`,
@@ -211,8 +219,10 @@ module.exports = {
     'chat.roomInfoWithPass': (rn, pa) => `Room: "${rn}" | Password: "${pa}"`,
     'chat.renameNotOpen': 'Room is not open.',
     'chat.renameSuccess': (rn) => `Room name changed to "${rn}".`,
+    'chat.renameSuccessHidden': 'Room name changed. Participants can type !room to get it via whisper.',
     'chat.passwordNotOpen': 'Room is not open.',
     'chat.passwordSuccess': (pa) => `Password changed to "${pa}".`,
+    'chat.passwordSuccessHidden': 'Password changed. Participants can type !room to get it via whisper.',
     'chat.startReady': (members) => `${members} Get ready! Private Match is about to start!`,
     'chat.rotated': (user) => `${user} rotated the rest.`,
     'chat.whisperRoomInfoNoPass': (rn) => `Thanks for joining! Room info: Room "${rn}" / No password`,
@@ -261,5 +271,9 @@ module.exports = {
     'label.sizeXLarge': 'Extra Large (44px)',
     'desc.restPrefixImage': 'Image or GIF (supports animation) displayed before resting members in browser sources like OBS.',
     'browser.restPrefix': '☕ {0}',
+    'update.btnUpdate': (v) => `⚡ Update to v${v}`,
+    'update.downloading': (p) => `Updating... ${p}%`,
+    'update.install': 'Restart to Apply',
+    'update.error': 'Failed to download update',
   },
 };
